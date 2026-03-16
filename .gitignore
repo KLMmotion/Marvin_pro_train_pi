@@ -204,3 +204,12 @@ cython_debug/
 checkpoints/
 wandb/
 
+
+# ignore large checkpoints
+checkpoints/
+
+# large files / experiment outputs
+checkpoints/
+wandb/
+__pycache__/
+*.pyc
