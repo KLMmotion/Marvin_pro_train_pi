@@ -42,13 +42,13 @@ except ImportError as e:
 # Checkpoint 路径（硬编码）
 CHECKPOINT_DIR = pathlib.Path(
     "/home/wyz/openpi/checkpoints/"
-    "pi05_pick_blue_bottle_libero_downsample4x/"
-    "plate_new_finetune/"
-    "30000"  # 使用最新的 30000 步 checkpoint
+    "pi05_lerobot_datasets0314/"
+    "lerobot_datasets0314_finetune/"
+    "28000"  # 使用最新的 30000 步 checkpoint
 )
 
 # Config 名称
-CONFIG_NAME = "pi05_pick_blue_bottle_libero_downsample4x"
+CONFIG_NAME = "pi05_lerobot_datasets0314"
 
 # 默认 prompt
 DEFAULT_PROMPT = "Pick up the blue square and move it to the blue plate"

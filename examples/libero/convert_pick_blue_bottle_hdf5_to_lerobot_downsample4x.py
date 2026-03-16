@@ -1,9 +1,6 @@
 """
 转换 pick_blue_bottle 数据集的 HDF5 格式数据到 LeRobot 格式的脚本（下采样4倍版本，仅使用右臂数据）。
 
-这个脚本专门用于处理 pick_blue_bottle 数据集的 HDF5 文件，并将数据下采样4倍。
-只使用右臂数据（左臂未使用），并包含右夹爪信息。
-
 HDF5 文件结构:
 - time: (T,) 时间戳
 - topics/_joint_states/:

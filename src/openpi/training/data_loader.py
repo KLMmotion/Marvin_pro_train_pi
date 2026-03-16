@@ -7,9 +7,25 @@ from typing import Literal, Protocol, SupportsIndex, TypeVar
 
 import jax
 import jax.numpy as jnp
-import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
 import numpy as np
 import torch
+
+# 延迟导入 lerobot（仅在需要时导入，避免策略服务器启动时失败）
+_lerobot_dataset = None
+
+def _get_lerobot_dataset():
+    """延迟导入 lerobot，仅在需要时导入"""
+    global _lerobot_dataset
+    if _lerobot_dataset is None:
+        try:
+            import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
+            _lerobot_dataset = lerobot_dataset
+        except ImportError as e:
+            raise ImportError(
+                "lerobot is required for data loading but not installed. "
+                "Install it with: pip install lerobot"
+            ) from e
+    return _lerobot_dataset
 
 import openpi.models.model as _model
 import openpi.training.config as _config
@@ -137,6 +153,7 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
+    lerobot_dataset = _get_lerobot_dataset()
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,

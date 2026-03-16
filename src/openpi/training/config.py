@@ -850,6 +850,30 @@ _CONFIGS = [
         log_interval=5,  # 每 10 个 step 记录一次指标到 wandb 和日志
         wandb_enabled=True,  # 启用 wandb 日志，包含 action reconstruction error
     ),
+    TrainConfig(
+        name="pi05_lerobot_datasets0314",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
+        data=LeRobotLiberoDataConfig(
+            repo_id="lerobot_datasets0314",  # 使用本地数据集
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+        ),
+        batch_size=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="/home/wyz/openpi/checkpoints/pi05_libero_pytorch.pt",
+        num_train_steps=30_000,
+        log_interval=5,
+        save_interval=2000,  # 每2000步保存一次checkpoint
+        wandb_enabled=True,
+    ),
     #
     # Fine-tuning Aloha configs.
     #

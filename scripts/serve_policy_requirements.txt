@@ -1,0 +1,42 @@
+# 策略服务器最小依赖（不包含训练相关的包如 lerobot）
+# 用于 Python 3.11 + uv 环境
+
+# 核心依赖
+numpy>=1.22.4,<2.0.0
+tyro>=0.9.5
+websockets
+
+# OpenPI 核心模块需要的依赖
+einops>=0.8.0
+equinox>=0.11.8
+flax==0.10.2
+jax[cuda12]==0.5.3
+jaxtyping==0.2.36
+ml_collections==1.0.0
+orbax-checkpoint==0.11.13
+pillow>=11.0.0
+sentencepiece>=0.2.0
+torch==2.7.1
+transformers==4.53.2
+
+# 其他工具
+tqdm-loggable>=0.2
+typing-extensions>=4.12.2
+wandb>=0.19.1
+rich>=14.0.0
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

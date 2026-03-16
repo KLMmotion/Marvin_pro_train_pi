@@ -45,6 +45,15 @@ except Exception:
     JointState = None
     ROS2_AVAILABLE = False
 
+# GStreamer WebRTC 相机（新硬件）支持
+try:
+    # 假设本仓库已在 PYTHONPATH 下，可以直接这样导入
+    from aiowebrtc.gst_camera_manager import GStreamerWebRTCCameraManager
+    GST_CAMERA_AVAILABLE = True
+except Exception:
+    GStreamerWebRTCCameraManager = None
+    GST_CAMERA_AVAILABLE = False
+
 
 # =========================
 # Configuration
@@ -307,12 +316,39 @@ Examples:
     parser.add_argument('--camera-serial', type=str, default=None,
                        help='RealSense serial number (if not specified, uses first available camera)')
     parser.add_argument('--show-camera', action='store_true',
-                       help='Show RealSense camera feed in a window (requires opencv-python)')
+                       help='Show camera feed in a window (requires opencv-python)')
+    # 新增：使用 GStreamer WebRTC 相机（四宫格视频流）
+    parser.add_argument('--use-gst-camera', action='store_true',
+                       help='Use GStreamer WebRTC camera (quad_tile) instead of RealSense/fake images')
+    parser.add_argument('--gst-url', type=str, default='ws://192.168.10.123:8555/quad_tile',
+                       help='WebSocket URL for GStreamer WebRTC camera')
+    parser.add_argument('--gst-quad-tile-view', type=int, default=0, choices=[0, 1, 2, 3],
+                       help='Quad-tile view index for GStreamer camera: 0=top-left, 1=top-right, 2=bottom-left, 3=bottom-right')
     args = parser.parse_args(argv)
 
-    # 初始化 RealSense 相机（如果启用）
+    # 初始化相机（RealSense 或 GStreamer），二选一
     camera_manager = None
-    if args.use_realsense:
+    if args.use_gst_camera:
+        if not GST_CAMERA_AVAILABLE:
+            print("❌ GStreamer WebRTC camera not available. Check aiowebrtc/gst_camera_manager.py and dependencies (GStreamer, websockets, gi).")
+            return 1
+        try:
+            camera_manager = GStreamerWebRTCCameraManager(
+                ws_url=args.gst_url,
+                show_video=args.show_camera,
+                quad_tile_view=args.gst_quad_tile_view,
+            )
+            # 启动 GStreamer pipeline
+            if not camera_manager.start():
+                print("❌ Failed to start GStreamer WebRTC camera pipeline")
+                return 1
+            print("✅ GStreamer WebRTC camera initialized")
+        except Exception as e:
+            print(f"❌ Failed to initialize GStreamer WebRTC camera: {e}")
+            import traceback
+            traceback.print_exc()
+            return 1
+    elif args.use_realsense:
         if not REALSENSE_AVAILABLE:
             print("❌ RealSense not available. Install with: pip install pyrealsense2")
             return 1
@@ -324,7 +360,8 @@ Examples:
             print(f"❌ Failed to initialize RealSense camera: {e}")
             return 1
     
-    if args.use_realsense and not ROS2_AVAILABLE and not args.test_mode:
+    # 如果使用相机但没有 ROS2 且不是 test_mode，则自动切换到 test_mode
+    if (args.use_realsense or args.use_gst_camera) and not ROS2_AVAILABLE and not args.test_mode:
         print("⚠️  ROS2 not available, but RealSense is enabled.")
         print("🔄 Automatically switching to test mode (no ROS2 required)")
         args.test_mode = True
@@ -340,22 +377,22 @@ Examples:
             print("✅ Connected to policy server")
             
             while True:
-                # 从 RealSense 获取图像或使用假图像
+                # 从相机（RealSense 或 GStreamer）获取图像或使用假图像
                 if camera_manager:
-                    # 从相机读取图像
+                    # 从相机读取图像（接口与 RealSense 一致，返回 RGB HWC）
                     cam_img = camera_manager.get_image()
                     if cam_img is not None:
-                        # 显示相机画面（如果启用）
+                        # 显示相机画面（如果启用且有 cv2）
                         if args.show_camera and CV2_AVAILABLE:
-                            # 显示原始图像（BGR 格式用于 OpenCV）
+                            # 显示 BGR 图像给 OpenCV（相机返回的是 RGB）
                             display_img = cam_img[:, :, ::-1]  # RGB -> BGR for OpenCV
-                            cv2.imshow('RealSense Camera Feed', display_img)
+                            cv2.imshow('Camera Feed', display_img)
                             # 按 'q' 键退出，或等待 1ms（非阻塞）
                             if cv2.waitKey(1) & 0xFF == ord('q'):
                                 print("🛑 Camera window closed by user")
                                 break
                         
-                        # 转换为 HWC 格式并调整大小
+                        # 转换为 HWC 格式并调整为 (224, 224, 3)
                         base_img_fixed = ensure_hwc_uint8(cam_img)
                         wrist_img_fixed = base_img_fixed  # 暂时使用相同图像
                     else:
@@ -432,31 +469,33 @@ Examples:
     rclpy.init()
     node = PoseSubscriber(args.topic, args.action_topic, args.joint_states_topic)
 
-    if args.use_realsense:
+    if args.use_gst_camera:
+        print("📷 Using GStreamer WebRTC camera for images")
+    elif args.use_realsense:
         print("📷 Using RealSense camera for images")
     else:
-        print("✅ TEST MODE: Sending fake LIBERO observation")
+        print("✅ Using fake LIBERO observation images")
     if args.publish_actions:
         print(f"📤 Publishing actions to: {args.action_topic}")
 
     try:
         while True:
-            # 从 RealSense 获取图像或使用假图像
+            # 从相机（RealSense 或 GStreamer）获取图像或使用假图像
             if camera_manager:
-                # 从相机读取图像
+                # 从相机读取图像（接口与 RealSense 一致，返回 RGB HWC）
                 cam_img = camera_manager.get_image()
                 if cam_img is not None:
-                    # 显示相机画面（如果启用）
+                    # 显示相机画面（如果启用且有 cv2）
                     if args.show_camera and CV2_AVAILABLE:
-                        # 显示原始图像（BGR 格式用于 OpenCV）
+                        # 显示 BGR 图像给 OpenCV（相机返回的是 RGB）
                         display_img = cam_img[:, :, ::-1]  # RGB -> BGR for OpenCV
-                        cv2.imshow('RealSense Camera Feed', display_img)
+                        cv2.imshow('Camera Feed', display_img)
                         # 按 'q' 键退出，或等待 1ms（非阻塞）
                         if cv2.waitKey(1) & 0xFF == ord('q'):
                             print("🛑 Camera window closed by user")
                             break
                     
-                    # 转换为 HWC 格式并调整大小
+                    # 转换为 HWC 格式并调整为 (224, 224, 3)
                     base_img_fixed = ensure_hwc_uint8(cam_img)
                     wrist_img_fixed = base_img_fixed  # 暂时使用相同图像
                 else:
@@ -521,6 +560,7 @@ Examples:
         if args.show_camera and CV2_AVAILABLE:
             cv2.destroyAllWindows()
         if camera_manager:
+            # RealSenseCameraManager 和 GStreamerWebRTCCameraManager 都实现了 stop()
             camera_manager.stop()
         node.destroy_node()
         rclpy.shutdown()

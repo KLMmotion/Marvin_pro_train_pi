@@ -509,270 +509,272 @@ class PI0Pytorch(nn.Module):
         return F.mse_loss(u_t, v_t, reduction="none")
 
     @torch.no_grad()
-    # def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
-    #     """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
-    #     bsize = observation.state.shape[0]
-    #     if noise is None:
-    #         actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
-    #         noise = self.sample_noise(actions_shape, device)
-
-    #     images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
-
-    #     prefix_embs, prefix_pad_masks, prefix_att_masks, total_img_tokens = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
-    #     prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-    #     prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
-
-    #     # Compute image and language key value cache
-    #     prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
-    #     self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
-
-    #     _, past_key_values = self.paligemma_with_expert.forward(
-    #         attention_mask=prefix_att_2d_masks_4d,
-    #         position_ids=prefix_position_ids,
-    #         past_key_values=None,
-    #         inputs_embeds=[prefix_embs, None],
-    #         use_cache=True,
-    #     )
-
-    #     dt = -1.0 / num_steps
-    #     dt = torch.tensor(dt, dtype=torch.float32, device=device)
-
-    #     x_t = noise
-    #     time = torch.tensor(1.0, dtype=torch.float32, device=device)
-    #     while time >= -dt / 2:
-    #         expanded_time = time.expand(bsize)
-    #         v_t = self.denoise_step(
-    #             state,
-    #             prefix_pad_masks,
-    #             past_key_values,
-    #             x_t,
-    #             expanded_time,
-    #         )
-
-    #         # Euler step - use new tensor assignment instead of in-place operation
-    #         x_t = x_t + dt * v_t
-    #         time += dt
-    #     return x_t
     def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
-        """Inference with detailed latency profiling (ViT / LLM / Flow-Matching)."""
-
-        class CUDATimer:
-            def __init__(self):
-                self.start = torch.cuda.Event(enable_timing=True)
-                self.end = torch.cuda.Event(enable_timing=True)
-
-            def __enter__(self):
-                torch.cuda.synchronize()
-                self.start.record()
-                return self
-
-            def __exit__(self, *args):
-                self.end.record()
-                torch.cuda.synchronize()
-
-            def elapsed_ms(self):
-                return self.start.elapsed_time(self.end)
-
-        timings = {}
-
-        # =========================
-        # 0) Prepare noise & input
-        # =========================
+        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
         bsize = observation.state.shape[0]
         if noise is None:
             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
             noise = self.sample_noise(actions_shape, device)
 
-        images, img_masks, lang_tokens, lang_masks, state = \
-            self._preprocess_observation(observation, train=False)
+        images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
 
-        # =========================
-        # 1) ViT (SigLIP) - 只编码图像
-        # =========================
-        vit_embs = []
-        vit_pad_masks = []
-        vit_att_masks = []
-        total_img_tokens = 0
-        
-        with CUDATimer() as t:
-            for img, img_mask in zip(images, img_masks, strict=True):
-                def image_embed_func(img):
-                    return self.paligemma_with_expert.embed_image(img)
-                
-                img_emb = self._apply_checkpoint(image_embed_func, img)
-                bsize, num_img_embs = img_emb.shape[:2]
-                
-                # Note: ToMe is applied inside ViT (SiglipEncoder) layer-by-layer
-                # No need to apply again here - the token reduction already happened in ViT
-                # Each image is processed separately through ViT, so ToMe is applied per image
-                total_img_tokens += num_img_embs
-                vit_embs.append(img_emb)
-                vit_pad_masks.append(img_mask[:, None].expand(bsize, num_img_embs))
-                vit_att_masks += [0] * num_img_embs
-        
-        # Check total token count after processing all images
-        # Check ToMe, ToFu, and V2Drop
-        has_tome = hasattr(self.config, 'tome_enabled') and self.config.tome_enabled
-        has_tofu = hasattr(self.config, 'tofu_enabled') and self.config.tofu_enabled
-        has_v2drop = hasattr(self.config, 'v2drop_enabled') and self.config.v2drop_enabled
-        
-        if has_tome or has_tofu or has_v2drop:
-            # Expected total token count after ToMe/ToFu: num_images * per_image_tokens
-            # For SigLIP So400m/14: 224x224 image -> 16x16 patches = 256 tokens per image
-            # With 3 images: 3 * 256 = 768 tokens (without optimization)
-            num_images = len(images)
-            original_total = num_images * 256
-            
-            # Calculate expected tokens based on enabled optimization
-            # Note: V2Drop is applied in LLM layers, not in ViT, so initial token count
-            # will be the same, but will reduce during LLM forward pass
-            if has_tofu:
-                # ToFu: filter to ratio, then optionally fuse
-                filtered_per_image = int(256 * self.config.tofu_ratio)
-                if hasattr(self.config, 'tofu_use_fusion') and self.config.tofu_use_fusion:
-                    expected_per_image = int(filtered_per_image * self.config.tofu_fusion_ratio)
-                else:
-                    expected_per_image = filtered_per_image
-                expected_total = num_images * expected_per_image
-                method_name = "ToFu"
-            elif has_tome:
-                # ToMe: merge tokens
-                expected_per_image = int(256 * self.config.tome_ratio) if self.config.tome_ratio < 0.5 else 128
-                expected_total = num_images * expected_per_image
-                method_name = "ToMe"
-            elif has_v2drop:
-                # V2Drop: applied in LLM, initial tokens unchanged
-                expected_total = original_total
-                method_name = "V2Drop (will reduce in LLM)"
-            else:
-                expected_total = original_total
-                method_name = "None"
-            
-            tokens_per_image = total_img_tokens // num_images if num_images > 0 else 0
-            reduction_pct = (1.0 - total_img_tokens / original_total) * 100 if original_total > 0 else 0.0
-            
-            if total_img_tokens < original_total * 0.8:  # At least 20% reduction
-                print(f"[{method_name} Check] ✅ Total image tokens reduced: {total_img_tokens} tokens ({num_images} images × {tokens_per_image} tokens/image, expected ~{expected_total}, reduction={reduction_pct:.1f}%)")
-            else:
-                print(f"[{method_name} Check] ⚠️ Total image tokens may not be reduced: {total_img_tokens} tokens ({num_images} images × {tokens_per_image} tokens/image, expected ~{expected_total}, reduction={reduction_pct:.1f}%)")
-        
-        timings["vit"] = t.elapsed_ms()
-        
-        # =========================
-        # 2) Text embed (语言 token 编码)
-        # =========================
-        with CUDATimer() as t:
-            def lang_embed_func(lang_tokens):
-                lang_emb = self.paligemma_with_expert.embed_language_tokens(lang_tokens)
-                lang_emb_dim = lang_emb.shape[-1]
-                return lang_emb * math.sqrt(lang_emb_dim)
-            
-            lang_emb = self._apply_checkpoint(lang_embed_func, lang_tokens)
-            num_lang_embs = lang_emb.shape[1]
-            vit_embs.append(lang_emb)
-            vit_pad_masks.append(lang_masks)
-            vit_att_masks += [0] * num_lang_embs
-            
-            prefix_embs = torch.cat(vit_embs, dim=1)
-            prefix_pad_masks = torch.cat(vit_pad_masks, dim=1)
-            prefix_att_masks = torch.tensor(vit_att_masks, dtype=torch.bool, device=prefix_pad_masks.device)
-            bsize = prefix_pad_masks.shape[0]
-            prefix_att_masks = prefix_att_masks[None, :].expand(bsize, len(vit_att_masks))
-        timings["text_embed"] = t.elapsed_ms()
-
+        prefix_embs, prefix_pad_masks, prefix_att_masks, total_img_tokens = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
-        # =========================
-        # 3) LLM prefix forward (KV cache)
-        # =========================
+        # Compute image and language key value cache
         prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
-        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"
+        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
 
-        with CUDATimer() as t:
-            _, past_key_values = self.paligemma_with_expert.forward(
-                attention_mask=prefix_att_2d_masks_4d,
-                position_ids=prefix_position_ids,
-                past_key_values=None,
-                inputs_embeds=[prefix_embs, None],
-                use_cache=True,
-            )
-        timings["llm_prefix"] = t.elapsed_ms()
+        _, past_key_values = self.paligemma_with_expert.forward(
+            attention_mask=prefix_att_2d_masks_4d,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=True,
+        )
 
-        # =========================
-        # 4) Flow Matching (ODE loop)
-        # =========================
         dt = -1.0 / num_steps
         dt = torch.tensor(dt, dtype=torch.float32, device=device)
 
         x_t = noise
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
+        while time >= -dt / 2:
+            expanded_time = time.expand(bsize)
+            v_t = self.denoise_step(
+                state,
+                prefix_pad_masks,
+                past_key_values,
+                x_t,
+                expanded_time,
+            )
 
-        flow_llm_total = 0.0
-        flow_other_total = 0.0
-        steps = 0
-
-        # 计时 Flow Matching 中的非 LLM 部分（Euler update 等）
-        with CUDATimer() as t_flow:
-            while time >= -dt / 2:
-                expanded_time = time.expand(bsize)
-
-                # ---- single denoise step (Expert LLM) ----
-                with CUDATimer() as t_step:
-                    v_t = self.denoise_step(
-                        state,
-                        prefix_pad_masks,
-                        past_key_values,
-                        x_t,
-                        expanded_time,
-                    )
-                flow_llm_total += t_step.elapsed_ms()
-                steps += 1
-
-                # Euler update (非 LLM 部分)
-                with CUDATimer() as t_euler:
-                    x_t = x_t + dt * v_t
-                    time += dt
-                flow_other_total += t_euler.elapsed_ms()
-
-        timings["flow_matching_total"] = t_flow.elapsed_ms()
-        timings["flow_llm_total"] = flow_llm_total
-        timings["flow_llm_avg"] = flow_llm_total / max(steps, 1)
-        timings["flow_other"] = flow_other_total
-        timings["flow_steps"] = steps
-
-        # =========================
-        # 5) 计算 LLM 总时间
-        # =========================
-        timings["llm_total"] = timings["llm_prefix"] + timings["flow_llm_total"]
-        
-        # =========================
-        # 6) Total
-        # =========================
-        timings["total"] = (
-            timings["vit"]
-            + timings["text_embed"]
-            + timings["llm_total"]
-            + timings["flow_other"]
-        )
-
-        # =========================
-        # 7) Print summary
-        # =========================
-        print(
-            f"\n[PI0 Inference Profiling]\n"
-            f"  ViT (SigLIP)            : {timings['vit']:.2f} ms\n"
-            f"  Text Embed             : {timings['text_embed']:.2f} ms\n"
-            f"  LLM (total)            : {timings['llm_total']:.2f} ms\n"
-            f"    ├─ prefix (KV cache): {timings['llm_prefix']:.2f} ms\n"
-            f"    └─ flow matching    : {timings['flow_llm_total']:.2f} ms "
-            f"(avg {timings['flow_llm_avg']:.2f} ms/step, {timings['flow_steps']} steps)\n"
-            f"  Flow Matching (other)  : {timings['flow_other']:.2f} ms\n"
-            f"  --------------------------------------\n"
-            f"  Total inference        : {timings['total']:.2f} ms\n"
-        )
-
+            # Euler step - use new tensor assignment instead of in-place operation
+            x_t = x_t + dt * v_t
+            time += dt
         return x_t
+    # def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
+    #     """Inference with detailed latency profiling (ViT / LLM / Flow-Matching)."""
+
+    #     class CUDATimer:
+    #         def __init__(self):
+    #             self.start = torch.cuda.Event(enable_timing=True)
+    #             self.end = torch.cuda.Event(enable_timing=True)
+
+    #         def __enter__(self):
+    #             torch.cuda.synchronize()
+    #             self.start.record()
+    #             return self
+
+    #         def __exit__(self, *args):
+    #             self.end.record()
+    #             torch.cuda.synchronize()
+
+    #         def elapsed_ms(self):
+    #             return self.start.elapsed_time(self.end)
+
+    #     timings = {}
+
+    #     # =========================
+    #     # 0) Prepare noise & input
+    #     # =========================
+    #     bsize = observation.state.shape[0]
+    #     if noise is None:
+    #         actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
+    #         noise = self.sample_noise(actions_shape, device)
+
+    #     images, img_masks, lang_tokens, lang_masks, state = \
+    #         self._preprocess_observation(observation, train=False)
+
+    #     # =========================
+    #     # 1) ViT (SigLIP) - 只编码图像
+    #     # =========================
+    #     vit_embs = []
+    #     vit_pad_masks = []
+    #     vit_att_masks = []
+    #     total_img_tokens = 0
+        
+    #     with CUDATimer() as t:
+    #         for img, img_mask in zip(images, img_masks, strict=True):
+    #             def image_embed_func(img):
+    #                 return self.paligemma_with_expert.embed_image(img)
+                
+    #             img_emb = self._apply_checkpoint(image_embed_func, img)
+    #             bsize, num_img_embs = img_emb.shape[:2]
+                
+    #             # Note: ToMe is applied inside ViT (SiglipEncoder) layer-by-layer
+    #             # No need to apply again here - the token reduction already happened in ViT
+    #             # Each image is processed separately through ViT, so ToMe is applied per image
+    #             total_img_tokens += num_img_embs
+    #             vit_embs.append(img_emb)
+    #             vit_pad_masks.append(img_mask[:, None].expand(bsize, num_img_embs))
+    #             vit_att_masks += [0] * num_img_embs
+        
+    #     # Check total token count after processing all images
+    #     # Check ToMe, ToFu, and V2Drop
+    #     has_tome = hasattr(self.config, 'tome_enabled') and self.config.tome_enabled
+    #     has_tofu = hasattr(self.config, 'tofu_enabled') and self.config.tofu_enabled
+    #     has_v2drop = hasattr(self.config, 'v2drop_enabled') and self.config.v2drop_enabled
+        
+    #     if has_tome or has_tofu or has_v2drop:
+    #         # Expected total token count after ToMe/ToFu: num_images * per_image_tokens
+    #         # For SigLIP So400m/14: 224x224 image -> 16x16 patches = 256 tokens per image
+    #         # With 3 images: 3 * 256 = 768 tokens (without optimization)
+    #         num_images = len(images)
+    #         original_total = num_images * 256
+            
+    #         # Calculate expected tokens based on enabled optimization
+    #         # Note: V2Drop is applied in LLM layers, not in ViT, so initial token count
+    #         # will be the same, but will reduce during LLM forward pass
+    #         if has_tofu:
+    #             # ToFu: filter to ratio, then optionally fuse
+    #             filtered_per_image = int(256 * self.config.tofu_ratio)
+    #             if hasattr(self.config, 'tofu_use_fusion') and self.config.tofu_use_fusion:
+    #                 expected_per_image = int(filtered_per_image * self.config.tofu_fusion_ratio)
+    #             else:
+    #                 expected_per_image = filtered_per_image
+    #             expected_total = num_images * expected_per_image
+    #             method_name = "ToFu"
+    #         elif has_tome:
+    #             # ToMe: merge tokens
+    #             expected_per_image = int(256 * self.config.tome_ratio) if self.config.tome_ratio < 0.5 else 128
+    #             expected_total = num_images * expected_per_image
+    #             method_name = "ToMe"
+    #         elif has_v2drop:
+    #             # V2Drop: applied in LLM, initial tokens unchanged
+    #             expected_total = original_total
+    #             method_name = "V2Drop (will reduce in LLM)"
+    #         else:
+    #             expected_total = original_total
+    #             method_name = "None"
+            
+    #         tokens_per_image = total_img_tokens // num_images if num_images > 0 else 0
+    #         reduction_pct = (1.0 - total_img_tokens / original_total) * 100 if original_total > 0 else 0.0
+            
+    #         if total_img_tokens < original_total * 0.8:  # At least 20% reduction
+    #             print(f"[{method_name} Check] ✅ Total image tokens reduced: {total_img_tokens} tokens ({num_images} images × {tokens_per_image} tokens/image, expected ~{expected_total}, reduction={reduction_pct:.1f}%)")
+    #         else:
+    #             print(f"[{method_name} Check] ⚠️ Total image tokens may not be reduced: {total_img_tokens} tokens ({num_images} images × {tokens_per_image} tokens/image, expected ~{expected_total}, reduction={reduction_pct:.1f}%)")
+        
+    #     timings["vit"] = t.elapsed_ms()
+        
+    #     # =========================
+    #     # 2) Text embed (语言 token 编码)
+    #     # =========================
+    #     with CUDATimer() as t:
+    #         def lang_embed_func(lang_tokens):
+    #             lang_emb = self.paligemma_with_expert.embed_language_tokens(lang_tokens)
+    #             lang_emb_dim = lang_emb.shape[-1]
+    #             return lang_emb * math.sqrt(lang_emb_dim)
+            
+    #         lang_emb = self._apply_checkpoint(lang_embed_func, lang_tokens)
+    #         num_lang_embs = lang_emb.shape[1]
+    #         vit_embs.append(lang_emb)
+    #         vit_pad_masks.append(lang_masks)
+    #         vit_att_masks += [0] * num_lang_embs
+            
+    #         prefix_embs = torch.cat(vit_embs, dim=1)
+    #         prefix_pad_masks = torch.cat(vit_pad_masks, dim=1)
+    #         prefix_att_masks = torch.tensor(vit_att_masks, dtype=torch.bool, device=prefix_pad_masks.device)
+    #         bsize = prefix_pad_masks.shape[0]
+    #         prefix_att_masks = prefix_att_masks[None, :].expand(bsize, len(vit_att_masks))
+    #     timings["text_embed"] = t.elapsed_ms()
+
+    #     prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+    #     prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+
+    #     # =========================
+    #     # 3) LLM prefix forward (KV cache)
+    #     # =========================
+    #     prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
+    #     self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"
+
+    #     with CUDATimer() as t:
+    #         _, past_key_values = self.paligemma_with_expert.forward(
+    #             attention_mask=prefix_att_2d_masks_4d,
+    #             position_ids=prefix_position_ids,
+    #             past_key_values=None,
+    #             inputs_embeds=[prefix_embs, None],
+    #             use_cache=True,
+    #         )
+    #     timings["llm_prefix"] = t.elapsed_ms()
+
+    #     # =========================
+    #     # 4) Flow Matching (ODE loop)
+    #     # =========================
+    #     dt = -1.0 / num_steps
+    #     dt = torch.tensor(dt, dtype=torch.float32, device=device)
+
+    #     x_t = noise
+    #     time = torch.tensor(1.0, dtype=torch.float32, device=device)
+
+    #     flow_llm_total = 0.0
+    #     flow_other_total = 0.0
+    #     steps = 0
+
+    #     # 计时 Flow Matching 中的非 LLM 部分（Euler update 等）
+    #     with CUDATimer() as t_flow:
+    #         while time >= -dt / 2:
+    #             expanded_time = time.expand(bsize)
+
+    #             # ---- single denoise step (Expert LLM) ----
+    #             with CUDATimer() as t_step:
+    #                 v_t = self.denoise_step(
+    #                     state,
+    #                     prefix_pad_masks,
+    #                     past_key_values,
+    #                     x_t,
+    #                     expanded_time,
+    #                 )
+    #             flow_llm_total += t_step.elapsed_ms()
+    #             steps += 1
+
+    #             # Euler update (非 LLM 部分)
+    #             with CUDATimer() as t_euler:
+    #                 x_t = x_t + dt * v_t
+    #                 time += dt
+    #             flow_other_total += t_euler.elapsed_ms()
+
+    #     timings["flow_matching_total"] = t_flow.elapsed_ms()
+    #     timings["flow_llm_total"] = flow_llm_total
+    #     timings["flow_llm_avg"] = flow_llm_total / max(steps, 1)
+    #     timings["flow_other"] = flow_other_total
+    #     timings["flow_steps"] = steps
+
+    #     # =========================
+    #     # 5) 计算 LLM 总时间
+    #     # =========================
+    #     timings["llm_total"] = timings["llm_prefix"] + timings["flow_llm_total"]
+        
+    #     # =========================
+    #     # 6) Total
+    #     # =========================
+    #     timings["total"] = (
+    #         timings["vit"]
+    #         + timings["text_embed"]
+    #         + timings["llm_total"]
+    #         + timings["flow_other"]
+    #     )
+
+    #     # =========================
+    #     # 7) Print summary
+    #     # =========================
+    #     print(
+    #         f"\n[PI0 Inference Profiling]\n"
+    #         f"  ViT (SigLIP)            : {timings['vit']:.2f} ms\n"
+    #         f"  Text Embed             : {timings['text_embed']:.2f} ms\n"
+    #         f"  LLM (total)            : {timings['llm_total']:.2f} ms\n"
+    #         f"    ├─ prefix (KV cache): {timings['llm_prefix']:.2f} ms\n"
+    #         f"    └─ flow matching    : {timings['flow_llm_total']:.2f} ms "
+    #         f"(avg {timings['flow_llm_avg']:.2f} ms/step, {timings['flow_steps']} steps)\n"
+    #         f"  Flow Matching (other)  : {timings['flow_other']:.2f} ms\n"
+    #         f"  --------------------------------------\n"
+    #         f"  Total inference        : {timings['total']:.2f} ms\n"
+    #     )
+
+    #     return x_t
+
+
     # def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
     #     import time
     #     timings = {}

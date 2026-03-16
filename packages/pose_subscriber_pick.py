@@ -391,10 +391,6 @@ if ROS2_AVAILABLE:
                 original_gripper = action_processed[6]
                 self.get_logger().info(f'🔍 Raw gripper value (dim 6, before processing): {original_gripper:.6f}')
                 
-                # 改进的gripper判断逻辑：
-                # 1. 使用累积状态防止频繁切换
-                # 2. 考虑负值情况（负值可能表示close指令）
-                # 3. 使用更严格的阈值和滞后（hysteresis）
                 
                 # 判断模型想要的状态（考虑正负值）
                 desired_state = 1.0 if (original_gripper > 0.01 or original_gripper < -0.005) else 0.0
@@ -485,16 +481,6 @@ def ensure_hwc_uint8(img: np.ndarray) -> np.ndarray:
 
 
 def is_using_realsense(using_realsense: bool, camera_manager) -> bool:
-    """
-    统一判断函数：检查是否正在使用 RealSense 相机作为输入源
-    
-    Args:
-        using_realsense: 显式布尔状态标志
-        camera_manager: RealSense 相机管理器实例
-    
-    Returns:
-        bool: True 如果正在使用 RealSense 相机，False 否则
-    """
     return using_realsense and camera_manager is not None
 
 

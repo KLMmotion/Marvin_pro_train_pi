@@ -17,6 +17,13 @@ from datasets import load_dataset
 from openpi.training import config as _config
 from openpi.policies import policy_config
 from openpi_client import image_tools
+from openpi.models import model as _model
+
+try:
+    from thop import profile, clever_format
+    THOP_AVAILABLE = True
+except ImportError:
+    THOP_AVAILABLE = False
 
 sys.path.append("/home/wyz/openpi/third_party/libero")
 from libero.libero import benchmark, get_libero_path
@@ -96,6 +103,106 @@ def _get_libero_env(task, resolution, seed):
 
 
 # ------------------------------------------------------------
+# ✅ FLOPs 计算函数
+# ------------------------------------------------------------
+def compute_flops(policy, resize_size: int = 224):
+    """
+    计算模型的FLOPs（浮点运算次数）
+    
+    Args:
+        policy: 策略对象
+        resize_size: 图像尺寸
+        
+    Returns:
+        tuple: (GFLOPs, MParams) - GFLOPs和参数量（百万）
+    """
+    if not THOP_AVAILABLE:
+        return None, None
+    
+    if not hasattr(policy, "model") or not hasattr(policy.model, "forward"):
+        print("⚠️ Warning: Cannot compute FLOPs - model structure not accessible")
+        return None, None
+    
+    try:
+        # 准备dummy输入
+        dummy_element = {
+            "observation/image": np.zeros((resize_size, resize_size, 3), dtype=np.uint8),
+            "observation/wrist_image": np.zeros((resize_size, resize_size, 3), dtype=np.uint8),
+            "observation/state": np.zeros(8, dtype=np.float32),
+            "prompt": "dummy task",
+        }
+        
+        # 转换输入格式（模拟policy.infer的预处理）
+        inputs = policy._input_transform(dummy_element)
+        
+        # 转换为PyTorch tensor
+        if not policy._is_pytorch_model:
+            print("⚠️ Warning: Model is not PyTorch, cannot compute FLOPs with thop")
+            return None, None
+        
+        inputs = {k: torch.from_numpy(np.array(v)).to(policy._pytorch_device)[None, ...] 
+                 for k, v in inputs.items()}
+        
+        # 创建Observation对象
+        observation = _model.Observation.from_dict(inputs)
+        
+        # 准备actions和noise（用于forward）
+        action_horizon = policy.model.config.action_horizon
+        action_dim = policy.model.config.action_dim
+        actions = torch.zeros((1, action_horizon, action_dim), 
+                             dtype=torch.float32, 
+                             device=policy._pytorch_device)
+        noise = torch.zeros((1, action_horizon, action_dim), 
+                           dtype=torch.float32, 
+                           device=policy._pytorch_device)
+        time_tensor = torch.ones(1, dtype=torch.float32, device=policy._pytorch_device)
+        
+        # 创建一个包装函数来帮助thop追踪计算图
+        def model_wrapper(obs, acts, n, t):
+            return policy.model.forward(obs, acts, n, t)
+        
+        # 使用thop计算FLOPs
+        model = policy.model
+        model.eval()
+        
+        with torch.inference_mode():
+            try:
+                # 尝试使用包装函数
+                macs, params = profile(
+                    model_wrapper, 
+                    inputs=(observation, actions, noise, time_tensor),
+                    verbose=False
+                )
+            except Exception as e1:
+                # 如果包装函数失败，尝试直接使用模型
+                try:
+                    macs, params = profile(
+                        model, 
+                        inputs=(observation, actions, noise, time_tensor),
+                        verbose=False
+                    )
+                except Exception as e2:
+                    print(f"⚠️ Warning: thop.profile failed with both methods")
+                    print(f"   Method 1 (wrapper) error: {type(e1).__name__}: {e1}")
+                    print(f"   Method 2 (direct) error: {type(e2).__name__}: {e2}")
+                    import traceback
+                    print("   Full traceback for method 2:")
+                    traceback.print_exc()
+                    return None, None
+        
+        GFLOPs = macs * 2 / 1e9  # MACs * 2 = FLOPs
+        MParams = params / 1e6
+        
+        return GFLOPs, MParams
+        
+    except Exception as e:
+        print(f"⚠️ Warning: Failed to compute FLOPs: {e}")
+        import traceback
+        traceback.print_exc()
+        return None, None
+
+
+# ------------------------------------------------------------
 # ✅ 参数类
 # ------------------------------------------------------------
 @dataclasses.dataclass
@@ -128,6 +235,21 @@ def eval_libero_prune(args: Args):
         _ = policy.infer(dummy_element)
     torch.cuda.synchronize()
     print("✅ Warmup done, start evaluation...\n")
+    
+    # ----------------------
+    # 计算FLOPs
+    print("📊 Computing FLOPs...")
+    if not THOP_AVAILABLE:
+        print("⚠️ Warning: thop library not available. FLOPs calculation will be skipped.")
+        print("   Install with: pip install thop")
+        GFLOPs, MParams = None, None
+    else:
+        GFLOPs, MParams = compute_flops(policy, args.resize_size)
+        if GFLOPs is not None:
+            print(f"✅ Model FLOPs: {GFLOPs:.2f} GFLOPs, Parameters: {MParams:.2f}M")
+        else:
+            print("⚠️ FLOPs calculation failed (check error messages above)")
+    print()
 
     # ----------------------
     benchmark_dict = benchmark.get_benchmark_dict()
@@ -242,6 +364,8 @@ def eval_libero_prune(args: Args):
     print("=" * 60)
     print(f"🎯 Final success rate on {args.task_suite_name}: {total_successes}/{total_episodes} = {(100 * total_successes / total_episodes):.2f}%")
     print(f"⚙️ Avg inference time over all tasks: {np.mean(total_infer_times):.2f} ± {np.std(total_infer_times):.2f} ms")
+    if GFLOPs is not None:
+        print(f"📊 Model FLOPs: {GFLOPs:.2f} GFLOPs, Parameters: {MParams:.2f}M")
     print("=" * 60)
 
 
